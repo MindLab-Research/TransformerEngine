@@ -219,6 +219,15 @@ __device__ __forceinline__ void colwise_scaling(
   const int warp = threadIdx.x / THREADS_PER_WARP;
   const int thread_lane = threadIdx.x % THREADS_PER_WARP;
 
+  // When SD == 32, WINDOWS_PER_BUFF_IN == 2 while THREADS_NUM / THREADS_PER_WARP == 4; warps 2..3
+  // would map to the same (tid_Y_colwise, tid_X_colwise) windows as warps 0..1 and race under
+  // stochastic rounding.
+  if constexpr (ScaleGeom<SD>::WINDOWS_PER_BUFF_IN < THREADS_NUM / THREADS_PER_WARP) {
+    if (warp >= ScaleGeom<SD>::WINDOWS_PER_BUFF_IN) {
+      return;
+    }
+  }
+
   const int tid_Y_colwise = (thread_lane / 2 + warp) % ScaleGeom<SD>::WINDOWS_PER_BUFF_IN;
   const int tid_X_colwise = thread_lane;
 
@@ -234,11 +243,11 @@ __device__ __forceinline__ void colwise_scaling(
   const int scale_tr_offset_Y = (stage_X * TILE_DIM_X) + 2 * tid_X_colwise;
   const int scale_tr_offset_X = (stage_Y * ScaleGeom<SD>::SCALES_PER_TILE_Y) + tid_Y_colwise;
 
-  __align__(8) IType rIn[2][ELTS_PER_THREAD];
+  __align__(8) IType rIn[2][SD];
   // Read (cache) a pair of input elements (S2R). Find NVFP4-block AMAX
   IType2 thread_amax_2x = {static_cast<IType>(0.0f), static_cast<IType>(0.0f)};
 #pragma unroll
-  for (int i = 0; i < ELTS_PER_THREAD; ++i) {
+  for (int i = 0; i < SD; ++i) {
     const IType2 elt_pair =
         ptx::ld_shared_b32(&sIn2x[buff_in][in_thread_offset_Y + i][in_thread_offset_X]);
     rIn[0][i] = elt_pair.x;
@@ -267,9 +276,9 @@ __device__ __forceinline__ void colwise_scaling(
         compute_nvfp4_scaling_coefficient<scaling_coeff_type>(S_dec_b_fp8, S_enc_colwise_block);
 
     // Scale elements
-    __align__(8) uint32_t rOut[ELTS_PER_THREAD / 8];
+    __align__(8) uint32_t rOut[SD / 8];
 #pragma unroll
-    for (int e = 0; e < ELTS_PER_THREAD / 8; ++e) {
+    for (int e = 0; e < SD / 8; ++e) {
       const uint64_t elts03 = *reinterpret_cast<uint64_t *>(&rIn[w][8 * e]);
       const uint64_t elts47 = *reinterpret_cast<uint64_t *>(&rIn[w][8 * e + 4]);
       if constexpr (USE_STOCHASTIC_ROUNDING) {
@@ -285,6 +294,13 @@ __device__ __forceinline__ void colwise_scaling(
     uint64_t &out_pack_16x = *reinterpret_cast<uint64_t *>(rOut);
     ptx::st_shared_b64(&sOut_tr[buff_out_tr][out_tr_thread_offset_Y + w][out_tr_thread_offset_X],
                        out_pack_16x);
+    // A 32-element window converts twice as many elements, so one 8-byte pack would leave half of
+    // the transposed tile untouched. NVFP4 (SD == 16) keeps its single store.
+    if constexpr (SD == 32) {
+      ptx::st_shared_b64(
+          &sOut_tr[buff_out_tr][out_tr_thread_offset_Y + w][out_tr_thread_offset_X + 8],
+          reinterpret_cast<const uint64_t *>(rOut)[1]);
+    }
   }
 }
 

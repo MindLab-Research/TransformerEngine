@@ -940,8 +940,10 @@ void nvte_set_tensor_param_v2(NVTETensor tensor, NVTETensorParam param, const vo
     case kNVTENVFP4E4M3Max:
       std::memcpy(&t.nvfp4_e4m3_max, buf, attr_size);
       // Need to rename this to nvfp4_scale_type_max
+      // dsv41-mxfp4-e8m0-block32: accept INT_MAX (2147483647) sentinel returned by
+      // get_nvfp4_scale_max() for kFloat8E8M0 so TensorWrapper copies round-trip cleanly.
       NVTE_CHECK(t.nvfp4_e4m3_max == 0 || t.nvfp4_e4m3_max == 448 || t.nvfp4_e4m3_max == 256 ||
-                     t.nvfp4_e4m3_max == 114688,
+                     t.nvfp4_e4m3_max == 114688 || t.nvfp4_e4m3_max == 2147483647,
                  "Unsupported NVFP4 scale type max (got ", t.nvfp4_e4m3_max, ")");
       break;
     default:

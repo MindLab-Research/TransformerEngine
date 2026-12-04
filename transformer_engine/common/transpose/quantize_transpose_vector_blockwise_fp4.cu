@@ -393,7 +393,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
 
   __syncthreads();
 
-  const int kNumThreadsReduce = kScaleBlockDim / kNVecOut;
+  constexpr int kBlockScaleDim = kIsE8Scaling ? 32 : 16;
+  constexpr int kNumThreadsReduce = kBlockScaleDim / kNVecOut;
+  (void)kScaleBlockDim;
   const float global_encode_scale =
       (kIsE8Scaling || global_amax == nullptr)
           ? 1.0f
@@ -423,7 +425,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
     const unsigned src_lane =
         (threadIdx.x % kThreadsPerWarp) / kNumThreadsReduce * kNumThreadsReduce;
     // This mask represents which threads should do the reduction together.
-    const unsigned mask = ((1 << kNumThreadsReduce) - 1) << src_lane;
+    const unsigned mask = ((1u << kNumThreadsReduce) - 1u) << src_lane;
     const bool is_src_lane = (threadIdx.x % kNumThreadsReduce) == 0;
 #pragma unroll
     for (int iter = 0; iter < num_iterations; ++iter) {
@@ -513,7 +515,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
                          (threadIdx.x % kNumThreadsStore) / kNumThreadsReduce;
         if constexpr (kSwizzledScale) {
           size_t offset = scale_factor_swizzled_offset<ScaleType>(
-              row_idx, col_idx, DIVUP(row_length, kScaleBlockDim));
+              row_idx, col_idx, DIVUP(row_length, static_cast<size_t>(kBlockScaleDim)));
           tile_scales_inv_c[offset] = scale_inv;
         } else {
           tile_scales_inv_c[row_idx * scale_stride_y + col_idx * scale_stride_x] = scale_inv;
@@ -637,7 +639,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
     const unsigned src_lane =
         (threadIdx.x % kThreadsPerWarp) / kNumThreadsReduce * kNumThreadsReduce;
     // This mask represents which threads should do the reduction together.
-    const unsigned mask = ((1 << kNumThreadsReduce) - 1) << src_lane;
+    const unsigned mask = ((1u << kNumThreadsReduce) - 1u) << src_lane;
     const bool is_src_lane = (threadIdx.x % kNumThreadsReduce) == 0;
 #pragma unroll
     for (int iter = 0; iter < num_iterations; ++iter) {
@@ -698,7 +700,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
                             (threadIdx.x % kNumThreadsStore) / kNumThreadsReduce);
           if constexpr (kSwizzledScale) {
             size_t offset = scale_factor_swizzled_offset<ScaleType>(
-                row_idx, col_idx, DIVUP(num_rows, kScaleBlockDim));
+                row_idx, col_idx, DIVUP(num_rows, static_cast<size_t>(kBlockScaleDim)));
             tile_scales_inv_t[offset] = scale_inv;
           } else {
             tile_scales_inv_t[row_idx * scale_t_stride_y + col_idx * scale_t_stride_x] = scale_inv;
@@ -764,9 +766,11 @@ void quantize_transpose_vector_blockwise_fp4_impl(
     const SimpleTensor& noop_tensor, cudaStream_t stream) {
 #if CUDA_VERSION >= 12080
 
-  // pow 2 scale is for MXFP4 since it's using E8M0 scaling
-  // raise error if pow2_scale is true
-  NVTE_CHECK(!pow2_scale, "No support for pow2_scale for MXFP4 for now");
+  constexpr bool kIsE8Scaling = std::is_same_v<ScaleType, fp8e8m0>;
+  NVTE_CHECK(!pow2_scale || kIsE8Scaling,
+             "pow2_scale is only supported with Float8E8M0 (MXFP4) scales.");
+  NVTE_CHECK(!(kIsE8Scaling && use_2d_quantization),
+             "2D block scaling is not supported for Float8E8M0 (MXFP4) scales.");
 
   NVTE_CHECK(return_identity || return_transpose,
              "At least one of return_identity or return_transpose must be true.");
@@ -831,7 +835,8 @@ void quantize_transpose_vector_blockwise_fp4_impl(
 
           dim3 grid(num_blocks_x, num_blocks_y, 1);
 
-          constexpr int kScaleBlockDim = 16; constexpr bool kPow2Scale = false;
+          constexpr int kScaleBlockDim = kIsE8Scaling ? 32 : 16;
+          constexpr bool kPow2Scale = kIsE8Scaling;
 
           const bool full_tile = row_length % kTileDim == 0 && num_rows % kTileDim == 0;
 

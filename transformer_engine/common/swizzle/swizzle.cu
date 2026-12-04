@@ -1241,13 +1241,18 @@ void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t s
       }
       case NVTE_NVFP4_1D_SCALING: {
         if (has_rowwise_scale_inv) {
+          const int block_size =
+              input->scale_inv.dtype == DType::kFloat8E8M0 ? MXFP8_BLOCK_SIZE : NVFP4_BLOCK_SIZE;
           original_M = input->flat_first_dim();
-          original_K = input->flat_last_dim() / NVFP4_BLOCK_SIZE;
+          original_K = DIVUP(input->flat_last_dim(), static_cast<size_t>(block_size));
           input_scale_inv_ptr = input->scale_inv.dptr;
           output_scale_inv_ptr = output->scale_inv.dptr;
         } else if (has_columnwise_scale_inv) {
+          const int block_size = input->columnwise_scale_inv.dtype == DType::kFloat8E8M0
+                                     ? MXFP8_BLOCK_SIZE
+                                     : NVFP4_BLOCK_SIZE;
           original_M = input->flat_last_dim();
-          original_K = input->flat_first_dim() / NVFP4_BLOCK_SIZE;
+          original_K = DIVUP(input->flat_first_dim(), static_cast<size_t>(block_size));
           input_scale_inv_ptr = input->columnwise_scale_inv.dptr;
           output_scale_inv_ptr = output->columnwise_scale_inv.dptr;
         }
@@ -1499,9 +1504,11 @@ void int4_vectorized_multi_tensor_swizzle(const std::vector<Tensor*>& input,
                    out_scales.numel() == static_cast<size_t>(padded_m) * padded_k,
                "Input and output scaling-factor shapes must match.");
     const auto [first_dim, last_dim] = input[i]->flat_2d_dims();
-    const int block_size = nvfp4 ? NVFP4_BLOCK_SIZE : MXFP8_BLOCK_SIZE;
+    const int block_size =
+        (nvfp4 && in_scales.dtype != DType::kFloat8E8M0) ? NVFP4_BLOCK_SIZE : MXFP8_BLOCK_SIZE;
     const int original_m = static_cast<int>(selected_rowwise ? first_dim : last_dim);
-    const int original_k = static_cast<int>((selected_rowwise ? last_dim : first_dim) / block_size);
+    const int original_k = static_cast<int>(
+        DIVUP(selected_rowwise ? last_dim : first_dim, static_cast<size_t>(block_size)));
     tensors[i] = {static_cast<const uint8_t*>(in_scales.dptr),
                   static_cast<uint8_t*>(out_scales.dptr),
                   padded_m,
@@ -1643,16 +1650,21 @@ void multi_tensor_swizzle_scaling_factors(const std::vector<Tensor*>& input,
       kernel_args.k_list[pos] = k;
       const auto [first_dim, last_dim] = input[i]->flat_2d_dims();
       if (!all_nvfp4 || all_has_data) {
-        int block_scale_size = all_nvfp4 ? NVFP4_BLOCK_SIZE : MXFP8_BLOCK_SIZE;
+        int block_scale_size =
+            (all_nvfp4 && input[i]->scale_inv.dtype != DType::kFloat8E8M0) ? NVFP4_BLOCK_SIZE
+                                                                          : MXFP8_BLOCK_SIZE;
         kernel_args.input_list[pos] = const_cast<void*>(input[i]->scale_inv.dptr);
         kernel_args.output_list[pos] = output[i]->scale_inv.dptr;
         kernel_args.original_m_list[pos] = first_dim;
-        kernel_args.original_k_list[pos] = last_dim / block_scale_size;
+        kernel_args.original_k_list[pos] = DIVUP(last_dim, static_cast<size_t>(block_scale_size));
       } else {
+        int block_scale_size =
+            input[i]->columnwise_scale_inv.dtype == DType::kFloat8E8M0 ? MXFP8_BLOCK_SIZE
+                                                                       : NVFP4_BLOCK_SIZE;
         kernel_args.input_list[pos] = const_cast<void*>(input[i]->columnwise_scale_inv.dptr);
         kernel_args.output_list[pos] = output[i]->columnwise_scale_inv.dptr;
         kernel_args.original_m_list[pos] = last_dim;
-        kernel_args.original_k_list[pos] = first_dim / NVFP4_BLOCK_SIZE;
+        kernel_args.original_k_list[pos] = DIVUP(first_dim, static_cast<size_t>(block_scale_size));
       }
       kernel_args.num_tensors++;
     }
