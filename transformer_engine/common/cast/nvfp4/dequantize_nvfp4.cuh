@@ -57,12 +57,12 @@ __global__ void __launch_bounds__(512)
   OVec *output_vec = reinterpret_cast<OVec *>(output);
 
   const size_t my_index = x + y * M;
+  // dsv41-mxfp4-e8m0-block32: for E8M0 one scale spans 32 elements = two of the kernel's groups.
+  const size_t _grp = std::is_same_v<ScaleType, fp8e8m0> ? (x >> 1) : x;
   size_t my_scale_index;
   if constexpr (WITH_GEMM_SWIZZLED_SCALES) {
-    my_scale_index = mxfp8::swizzle::gemm_swizzled_scale_idx(y, x, num_scale_tiles_X);
+    my_scale_index = mxfp8::swizzle::gemm_swizzled_scale_idx(y, _grp, num_scale_tiles_X);
   } else {
-    // dsv41-mxfp4-e8m0-block32: for E8M0 one scale spans 32 elements = two of the kernel's groups.
-    const size_t _grp = std::is_same_v<ScaleType, fp8e8m0> ? (x >> 1) : x;
     my_scale_index = _grp + y * scale_stride;
   }
   const size_t my_output_index = (x + y * M) * 4;
@@ -150,7 +150,9 @@ inline void dequantize(const Tensor &input, Tensor *output, cudaStream_t stream)
   const size_t total = N * Mread;
   const size_t threads = 512;
   const size_t blocks = DIVUP(total, threads);
-  const size_t num_scale_tiles_X = DIVUP(Mread, static_cast<size_t>(4));
+  const size_t scale_cols =
+      (scale_dtype == DType::kFloat8E8M0) ? DIVUP(M, static_cast<size_t>(32)) : Mread;
+  const size_t num_scale_tiles_X = DIVUP(scale_cols, static_cast<size_t>(4));
   NVTE_CHECK(!row_scaled_nvfp4 || input.amax.dptr != nullptr,
              "Row-scaled NVFP4 does not support disabling second-level scaling.");
   NVTE_CHECK(!row_scaled_nvfp4 || input.amax.numel() == N,
