@@ -18,7 +18,10 @@ from transformer_engine.common.triton.permutation import (
     _unpermute_kernel,
     _unpermute_bwd_with_merging_probs_kernel,
     _make_chunk_sort_map_kernel,
+    _make_chunk_sort_offsets_kernel,
+    _make_chunk_sort_map_fast_kernel,
     _sort_chunks_by_map_kernel,
+    _sort_chunks_by_map_from_padded_kernel,
 )
 
 
@@ -391,13 +394,43 @@ def make_chunk_sort_map(
         Number of splits of split_sizes and sorted_indices.
     """
     row_id_map = torch.empty((num_tokens,), dtype=torch.int32, device=te_device_type())
+    if num_tokens == 0:
+        return row_id_map
+    idx_w = triton.next_power_of_2(num_splits)
+    if num_tokens >= 1024 and idx_w <= 1024:
+        in_cumsum = torch.empty((num_splits,), dtype=torch.int32, device=te_device_type())
+        out_starts = torch.empty((num_splits,), dtype=torch.int32, device=te_device_type())
+        total_valid = torch.empty((1,), dtype=torch.int32, device=te_device_type())
+        _make_chunk_sort_offsets_kernel[(1,)](
+            split_sizes,
+            sorted_indices,
+            in_cumsum,
+            out_starts,
+            total_valid,
+            num_splits=num_splits,
+            IDX_LOAD_WIDTH=idx_w,
+            num_warps=4,
+        )
+        block_t = 128 if idx_w >= 512 else 256
+        _make_chunk_sort_map_fast_kernel[(triton.cdiv(num_tokens, block_t),)](
+            in_cumsum,
+            out_starts,
+            total_valid,
+            row_id_map,
+            num_tokens,
+            num_splits=num_splits,
+            IDX_LOAD_WIDTH=idx_w,
+            BLOCK_T=block_t,
+            num_warps=4,
+        )
+        return row_id_map
     grid = (num_tokens,)
     _make_chunk_sort_map_kernel[grid](
         split_sizes,
         sorted_indices,
         row_id_map,
         num_splits,
-        IDX_LOAD_WIDTH=triton.next_power_of_2(num_splits),
+        IDX_LOAD_WIDTH=idx_w,
     )
     return row_id_map
 
@@ -409,6 +442,7 @@ def sort_chunks_by_map(
     num_tokens: int,
     hidden_size: int,
     is_forward: bool,
+    src_row_map: torch.Tensor | None = None,
 ):
     """
     Sort chunks with row_id_map.
@@ -416,7 +450,7 @@ def sort_chunks_by_map(
     Parameters
     ----------
     inp : torch.Tensor
-        Input tensor of shape `[num_tokens, hidden_size]`.
+        Input tensor of shape `[num_tokens, hidden_size]` (or padded source when `src_row_map` is set).
     row_id_map : torch.Tensor
         The token to expert mapping tensor of shape `[num_tokens,]`.
     probs : torch.Tensor
@@ -427,12 +461,34 @@ def sort_chunks_by_map(
         Hidden size of the input tensor.
     is_forward : bool
         Whether the sort is for forward or backward.
+    src_row_map : torch.Tensor, optional
+        Optional row-indirection map applied to the logical source row before reading `inp`
+        (enables zero-copy gather + chunk-sort from padded/psum layouts).
     """
     output = torch.empty((num_tokens, hidden_size), dtype=inp.dtype, device=te_device_type())
     if probs is not None:
         permuted_probs = torch.empty((num_tokens,), dtype=probs.dtype, device=te_device_type())
     else:
         permuted_probs = None
+    if num_tokens == 0:
+        return output, permuted_probs
+    if src_row_map is not None:
+        assert probs is None, "src_row_map does not support probs permutation"
+        # pylint: disable=unnecessary-lambda-assignment
+        grid_pad = lambda META: (num_tokens, triton.cdiv(hidden_size, META["BLOCK_SIZE"]))
+        _sort_chunks_by_map_from_padded_kernel[grid_pad](
+            inp,
+            row_id_map,
+            src_row_map,
+            inp.stride(0),
+            inp.stride(1),
+            output.stride(0),
+            output.stride(1),
+            output,
+            hidden_size=hidden_size,
+            FORWARD=is_forward,
+        )
+        return output, permuted_probs
     # pylint: disable=unnecessary-lambda-assignment
     grid = lambda META: (num_tokens, triton.cdiv(hidden_size, META["BLOCK_SIZE"]))
     _sort_chunks_by_map_kernel[grid](

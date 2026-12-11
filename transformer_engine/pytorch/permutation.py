@@ -1358,3 +1358,30 @@ def moe_sort_chunks_by_index_with_probs(
         inp, split_sizes, sorted_index, probs
     )
     return output, permuted_probs
+
+
+@torch.no_grad()
+def moe_sort_chunks_by_index_from_padded(
+    inp_padded: torch.Tensor,
+    src_row_map: torch.Tensor,
+    split_sizes: torch.Tensor,
+    sorted_index: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-copy fused gather (via ``src_row_map``) + chunk-sort for padded/psum layouts."""
+    num_tokens = int(src_row_map.size(0))
+    hidden_size = int(inp_padded.size(1))
+    if num_tokens == 0:
+        return inp_padded.new_empty((0, hidden_size))
+    row_id_map = triton_permutation.make_chunk_sort_map(
+        split_sizes, sorted_index, num_tokens, int(split_sizes.size(0))
+    )
+    output, _ = triton_permutation.sort_chunks_by_map(
+        inp_padded,
+        row_id_map,
+        None,
+        num_tokens,
+        hidden_size,
+        is_forward=True,
+        src_row_map=src_row_map,
+    )
+    return output
