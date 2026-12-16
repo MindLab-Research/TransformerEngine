@@ -644,3 +644,109 @@ try:
     )(_sort_chunks_by_map_kernel)
 except RuntimeError:
     pass
+
+
+@triton.jit
+def _make_chunk_sort_offsets_kernel(
+    split_sizes_ptr,
+    sorted_indices_ptr,
+    in_cumsum_ptr,
+    out_starts_by_in_chunk_ptr,
+    total_valid_ptr,
+    num_splits: tl.constexpr,
+    IDX_LOAD_WIDTH: tl.constexpr,
+):
+    """Single-CTA precompute of input cumsum & per-input-chunk output start offsets."""
+    offs = tl.arange(0, IDX_LOAD_WIDTH)
+    mask = offs < num_splits
+    in_sizes = tl.load(split_sizes_ptr + offs, mask=mask, other=0).to(tl.int32)
+    in_cumsum = tl.cumsum(in_sizes, axis=0)
+    total_valid = tl.sum(in_sizes, axis=0)
+    tl.store(in_cumsum_ptr + offs, in_cumsum, mask=mask)
+    tl.store(total_valid_ptr, total_valid)
+
+    sorted_idx = tl.load(sorted_indices_ptr + offs, mask=mask, other=0).to(tl.int32)
+    out_sizes = tl.load(split_sizes_ptr + sorted_idx, mask=mask, other=0).to(tl.int32)
+    out_cumsum = tl.cumsum(out_sizes, axis=0)
+    out_starts = out_cumsum - out_sizes
+    tl.store(out_starts_by_in_chunk_ptr + sorted_idx, out_starts, mask=mask)
+
+
+@triton.jit
+def _make_chunk_sort_map_fast_kernel(
+    in_cumsum_ptr,
+    out_starts_by_in_chunk_ptr,
+    total_valid_ptr,
+    dst_rows_ptr,
+    num_tokens,
+    num_splits: tl.constexpr,
+    IDX_LOAD_WIDTH: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """Vectorized BLOCK_T-tokens/CTA chunk sort map builder (256x fewer CTAs than 1-tok/CTA)."""
+    pid = tl.program_id(0)
+    t_offs = pid * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_mask = t_offs < num_tokens
+    total_valid = tl.load(total_valid_ptr)
+
+    s_offs = tl.arange(0, IDX_LOAD_WIDTH)
+    s_mask = s_offs < num_splits
+    in_cumsum = tl.load(in_cumsum_ptr + s_offs, mask=s_mask, other=0x7FFFFFFF)
+    # Count how many cumsum entries are <= t (gives input_chunk_idx for each token).
+    lt_mat = in_cumsum[None, :] <= t_offs[:, None]
+    in_chunk = tl.sum(tl.where(lt_mat & s_mask[None, :], 1, 0), axis=1)
+    prev_chunk = tl.maximum(in_chunk - 1, 0)
+    in_presum = tl.where(
+        in_chunk > 0,
+        tl.load(in_cumsum_ptr + prev_chunk, mask=t_mask & (in_chunk > 0), other=0),
+        0,
+    )
+    in_off = t_offs - in_presum
+    out_start = tl.load(
+        out_starts_by_in_chunk_ptr + in_chunk,
+        mask=t_mask & (in_chunk < num_splits),
+        other=0,
+    )
+    dst_row = tl.where(t_offs < total_valid, out_start + in_off, t_offs)
+    tl.store(dst_rows_ptr + t_offs, dst_row, mask=t_mask)
+
+
+@triton.jit
+def _sort_chunks_by_map_from_padded_kernel(
+    input_ptr,
+    row_id_map_ptr,
+    src_row_map_ptr,
+    stride_input_token,
+    stride_input_hidden,
+    stride_output_token,
+    stride_output_hidden,
+    output_ptr,
+    hidden_size: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    FORWARD: tl.constexpr,
+):
+    """2D-coalesced zero-copy gather (via src_row_map) + chunk-sort kernel."""
+    pid_t = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    if FORWARD:
+        logical_src = pid_t.to(tl.int64)
+        dst_row = tl.load(row_id_map_ptr + pid_t).to(tl.int64)
+    else:
+        logical_src = tl.load(row_id_map_ptr + pid_t).to(tl.int64)
+        dst_row = pid_t.to(tl.int64)
+    src_row = tl.load(src_row_map_ptr + logical_src).to(tl.int64)
+    current_offset = pid_h * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = current_offset < hidden_size
+    input_offsets = src_row * stride_input_token + current_offset * stride_input_hidden
+    output_offsets = dst_row * stride_output_token + current_offset * stride_output_hidden
+    inp = tl.load(input_ptr + input_offsets, mask=mask)
+    tl.store(output_ptr + output_offsets, inp, mask=mask)
+
+
+try:
+    _sort_chunks_by_map_from_padded_kernel = triton.autotune(
+        configs=_permutation_autotune_configs(),
+        key=["hidden_size"],
+    )(_sort_chunks_by_map_from_padded_kernel)
+except RuntimeError:
+    pass
